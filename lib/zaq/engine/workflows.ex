@@ -414,14 +414,47 @@ defmodule Zaq.Engine.Workflows do
     end
   end
 
-  @doc "Updates a workflow."
-  @spec update_workflow(Workflow.t(), map(), keyword()) ::
-          {:ok, Workflow.t()} | {:error, Ecto.Changeset.t()}
-  def update_workflow(%Workflow{} = workflow, attrs, _opts \\ []) do
+  @doc "Updates a workflow, optionally comparing a revision under a row lock."
+  @spec update_workflow(Workflow.t() | Ecto.UUID.t(), map(), keyword()) ::
+          {:ok, Workflow.t()} | {:error, Ecto.Changeset.t() | :not_found | :conflict}
+  def update_workflow(workflow, attrs, opts \\ [])
+
+  def update_workflow(%Workflow{} = workflow, attrs, _opts) do
     workflow
     |> Workflow.changeset(attrs)
     |> validate_composition()
     |> Repo.update()
+  end
+
+  def update_workflow(id, attrs, opts) when is_binary(id) do
+    revision = Keyword.fetch!(opts, :expected_revision)
+    query = from(w in Workflow, where: w.id == ^id, lock: "FOR UPDATE")
+
+    Repo.transaction(fn ->
+      with %Workflow{} = workflow <- Repo.one(query),
+           true <- Workflow.revision(workflow) == revision,
+           {:ok, updated} <- update_workflow(workflow, attrs) do
+        updated
+      else
+        nil -> Repo.rollback(:not_found)
+        false -> Repo.rollback(:conflict)
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+  end
+
+  @doc "Returns the editable workflow definition with its identity and revision."
+  def workflow_definition(%Workflow{} = workflow) do
+    workflow
+    |> serialize_steps()
+    |> Map.merge(%{
+      "id" => workflow.id,
+      "name" => workflow.name,
+      "description" => workflow.description,
+      "status" => workflow.status,
+      "settings" => workflow.settings,
+      "revision" => Workflow.revision(workflow)
+    })
   end
 
   @doc "Archives a workflow (soft-delete). Does not delete run history."

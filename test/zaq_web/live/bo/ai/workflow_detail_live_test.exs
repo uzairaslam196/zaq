@@ -6,17 +6,20 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLiveTest do
   import Zaq.AccountsFixtures
 
   alias Zaq.Accounts
-  alias Zaq.Engine.Workflows
+  alias Zaq.Engine.{Api, Workflows}
 
   setup :verify_on_exit!
 
   setup %{conn: conn} do
-    user = user_fixture(%{username: "wf-detail-test-#{System.unique_integer([:positive])}"})
+    user = admin_fixture(%{username: "wf-detail-test-#{System.unique_integer([:positive])}"})
     {:ok, user} = Accounts.change_password(user, %{password: "StrongPass1!"})
     stub(Zaq.NodeRouterMock, :find_node, fn _supervisor -> :services@localhost end)
 
     stub(Zaq.NodeRouterMock, :dispatch, fn event ->
       case event.request do
+        %{action: "update"} ->
+          Api.handle_event(event, Keyword.fetch!(event.opts, :action), %{})
+
         %{module: mod, function: fun, args: args} when is_atom(mod) and is_atom(fun) ->
           %{event | response: apply(mod, fun, args)}
 
@@ -539,6 +542,126 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLiveTest do
     end
   end
 
+  describe "step editor" do
+    test "selects, cancels and saves a step without changing workflow identity", %{conn: conn} do
+      workflow = workflow_fixture()
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+
+      assert render_click(view, "select_step", %{"step_name" => "fetch"}) =~ "Step inputs"
+      refute render_click(view, "cancel_step_edit", %{}) =~ "workflow-step-editor"
+
+      render_click(view, "select_step", %{"step_name" => "fetch"})
+
+      assert render_submit(view, "save_step_edit", %{
+               "inputs" => %{"0" => %{"key" => "label", "value" => Jason.encode!("changed")}}
+             }) =~ "Workflow step updated."
+
+      assert [%{params: %{"label" => "changed"}}] = Workflows.get_workflow!(workflow.id).nodes
+    end
+
+    test "edits a batch, a nested action, and its incoming mapping and condition", %{conn: conn} do
+      child = %{
+        "name" => "join",
+        "type" => "action",
+        "module" => "Zaq.Agent.Tools.Workflow.Concat",
+        "params" => %{"separator" => "-"}
+      }
+
+      batch = %{
+        name: "batch",
+        type: "action",
+        module: "Zaq.Agent.Tools.Workflow.Batch",
+        index: 1,
+        params: %{"batch_size" => 3, "process" => [child]}
+      }
+
+      workflow =
+        workflow_fixture(%{
+          nodes: [@valid_node, batch],
+          edges: [%{from: "fetch", to: "batch", mapping: %{"items" => "fetch.rows"}}]
+        })
+
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      html = render_click(view, "select_step", %{"step_name" => "batch"})
+      assert html =~ "Batch configuration"
+      assert html =~ "Batch steps"
+      assert html =~ "fetch.rows"
+
+      assert render_submit(view, "save_step_edit", %{
+               "inputs" => %{"0" => %{"key" => "batch_size", "value" => "5"}},
+               "children" => %{
+                 "process" => %{
+                   "0" => %{"0" => %{"key" => "separator", "value" => Jason.encode!(",")}}
+                 }
+               },
+               "edges" => %{
+                 "0" => %{
+                   "mapping" => %{"0" => %{"key" => "items", "value" => "fetch.records"}},
+                   "condition" => %{
+                     "op" => "not_empty",
+                     "field" => "fetch.records",
+                     "value" => ""
+                   }
+                 }
+               }
+             }) =~ "Workflow step updated."
+
+      updated = Workflows.get_workflow!(workflow.id)
+      assert [_, %{params: %{"batch_size" => 5, "process" => [nested]}}] = updated.nodes
+      assert nested == put_in(child, ["params", "separator"], ",")
+      assert [%{mapping: %{"items" => "fetch.records"}, condition: condition}] = updated.edges
+      assert condition == %{"op" => "not_empty", "field" => "fetch.records"}
+    end
+
+    test "preserves invalid input and shows an actionable error", %{conn: conn} do
+      workflow = workflow_fixture()
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      render_click(view, "select_step", %{"step_name" => "fetch"})
+
+      assert render_submit(view, "save_step_edit", %{
+               "inputs" => %{"0" => %{"key" => "label", "value" => "invalid-json"}}
+             }) =~ "label must be a valid JSON value"
+
+      assert has_element?(view, "input[value=invalid-json]")
+      assert [%{params: %{}}] = Workflows.get_workflow!(workflow.id).nodes
+    end
+
+    test "shows concurrent edits without discarding the submitted draft", %{conn: conn} do
+      workflow = workflow_fixture()
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      render_click(view, "select_step", %{"step_name" => "fetch"})
+
+      assert {:ok, _} = Workflows.update_workflow(workflow, %{name: "Concurrent rename"})
+
+      assert render_submit(view, "save_step_edit", %{
+               "inputs" => %{"0" => %{"key" => "label", "value" => Jason.encode!("draft")}}
+             }) =~ "Another edit changed this workflow."
+
+      assert has_element?(view, "#workflow-step-form input[value=label]")
+
+      assert %{name: "Concurrent rename", nodes: [%{params: %{}}]} =
+               Workflows.get_workflow!(workflow.id)
+    end
+
+    test "rejects forged save events without dispatching an update", %{conn: conn} do
+      workflow = workflow_fixture()
+      user = user_fixture()
+      {:ok, user} = Accounts.change_password(user, %{password: "StrongPass1!"})
+      conn = init_test_session(conn, %{user_id: user.id})
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      render_click(view, "select_step", %{"step_name" => "fetch"})
+
+      stub(Zaq.NodeRouterMock, :dispatch, fn event ->
+        flunk("Unauthorized event was dispatched: #{inspect(event.request)}")
+      end)
+
+      assert render_submit(view, "save_step_edit", %{}) =~ "Administrator access is required"
+
+      assert render_submit(view, "save_edit", %{"name" => "Otherwise valid", "description" => ""}) =~
+               "Administrator access is required"
+    end
+  end
+
   describe "helper fallbacks" do
     test "redirects when fetch_workflow returns non-workflow response", %{conn: conn} do
       stub(Zaq.NodeRouterMock, :dispatch, fn event ->
@@ -805,7 +928,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLiveTest do
 
       stub(Zaq.NodeRouterMock, :dispatch, fn event ->
         case event.request do
-          %{function: :update_workflow, args: [_w, %{name: _, description: _}]} ->
+          %{action: "update", updates: %{"name" => _, "description" => _}} ->
             %{event | response: :error}
 
           %{module: mod, function: fun, args: args} ->

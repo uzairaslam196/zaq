@@ -80,7 +80,7 @@ defmodule Zaq.Engine.Extension.Actions do
     if size in 1..100 and byte_size(invocation.page_token) <= 256 and
          String.valid?(invocation.page_token) do
       entries =
-        Registry.tools()
+        extension_tools()
         |> Enum.sort_by(& &1.key)
         |> Enum.filter(&(&1.key > invocation.page_token))
 
@@ -154,14 +154,18 @@ defmodule Zaq.Engine.Extension.Actions do
   end
 
   defp lookup(key) do
-    case Registry.resolve_modules([key]) do
-      {:ok, [module]} ->
-        Code.ensure_loaded!(module)
-        {:ok, Enum.find(Registry.tools(), &(&1.key == key))}
-
-      _ ->
+    case Enum.find(extension_tools(), &(&1.key == key)) do
+      nil ->
         :unknown
+
+      descriptor ->
+        Code.ensure_loaded!(descriptor.module)
+        {:ok, descriptor}
     end
+  end
+
+  defp extension_tools do
+    Enum.filter(Registry.tools(), &Map.get(&1, :extension_available, true))
   end
 
   defp metadata(descriptor) do
