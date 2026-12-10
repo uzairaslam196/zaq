@@ -5,6 +5,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
   """
   use Phoenix.Component
 
+  alias Phoenix.LiveView.JS
   alias Zaq.Engine.Workflows.EdgeCondition
   alias ZaqWeb.Components.DesignSystem.Button, as: DSButton
 
@@ -78,7 +79,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
   defp valid_group?(_group, _fun), do: false
 
   def updates(editor, params) do
-    with {:ok, config} <- parse_rows(params["inputs"], :json, "Step inputs"),
+    with {:ok, config} <- parse_rows(params["inputs"], :json, "inputs"),
          {:ok, updated_params} <- merge_pipeline_inputs(editor, config, params["children"]),
          {:ok, edges} <- update_edges(editor, params["edges"] || %{}) do
       nodes =
@@ -104,24 +105,24 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
     params
     |> Map.take(@pipelines)
     |> collect(fn {key, nodes} ->
-      with {:ok, updated} <- update_children(nodes, fields[key] || %{}) do
+      with {:ok, updated} <- update_children(nodes, fields[key] || %{}, key) do
         {:ok, {key, updated}}
       end
     end)
   end
 
-  defp update_children(nodes, fields) when is_list(nodes) do
+  defp update_children(nodes, fields, pipeline) when is_list(nodes) do
     nodes
     |> Enum.with_index()
     |> collect(fn {node, index} ->
-      case parse_rows(fields[to_string(index)], :json, node["name"]) do
+      case parse_rows(fields[to_string(index)], :json, "children[#{pipeline}][#{index}]") do
         {:ok, params} -> {:ok, Map.put(node, "params", params)}
         error -> error
       end
     end)
   end
 
-  defp update_children(value, _fields), do: {:ok, value}
+  defp update_children(value, _fields, _pipeline), do: {:ok, value}
 
   defp update_edges(editor, fields) do
     adjacent = Map.new(editor.adjacent, fn {edge, index} -> {index, edge} end)
@@ -130,18 +131,19 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
     |> Enum.with_index()
     |> collect(fn {edge, index} ->
       if Map.has_key?(adjacent, index) do
-        update_edge(edge, fields[to_string(index)] || %{})
+        update_edge(edge, fields[to_string(index)] || %{}, "edges[#{index}]")
       else
         {:ok, edge}
       end
     end)
   end
 
-  defp update_edge(edge, fields) do
+  defp update_edge(edge, fields, prefix) do
     label = "#{edge["from"]} → #{edge["to"]}"
 
-    with {:ok, mapping} <- parse_rows(fields["mapping"], :text, "#{label} mapping"),
-         {:ok, condition} <- parse_condition(fields["condition"] || %{}, label) do
+    with {:ok, mapping} <- parse_rows(fields["mapping"], :text, "#{prefix}[mapping]"),
+         {:ok, condition} <-
+           parse_condition(fields["condition"] || %{}, "#{prefix}[condition]", label) do
       edge = Map.put(edge, "mapping", mapping)
 
       {:ok,
@@ -152,7 +154,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
     end
   end
 
-  defp parse_condition(%{"op" => op} = fields, label) when op != "" do
+  defp parse_condition(%{"op" => op} = fields, prefix, label) when op != "" do
     condition = Map.take(fields, ["field", "op"])
 
     condition =
@@ -160,21 +162,39 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
         do: condition,
         else: Map.put(condition, "type", fields["type"])
 
-    case fields["value"] do
-      value when value in [nil, ""] ->
-        {:ok, condition}
+    with {:ok, condition} <- parse_expected_value(fields["value"], condition, prefix, label) do
+      case EdgeCondition.changeset(condition) do
+        %{valid?: true} ->
+          {:ok, condition}
 
-      value ->
-        case Jason.decode(value) do
-          {:ok, decoded} -> {:ok, Map.put(condition, "value", decoded)}
-          {:error, _} -> {:error, "#{label}: condition value must be valid JSON."}
-        end
+        %{errors: [{field, {message, opts}} | _]} ->
+          field_error("#{prefix}[#{field}]", "#{label}: #{field} #{interpolate(message, opts)}.")
+      end
     end
   end
 
-  defp parse_condition(_fields, _label), do: {:ok, nil}
+  defp parse_condition(_fields, _prefix, _label), do: {:ok, nil}
 
-  defp parse_rows(rows, mode, label) when is_map(rows) do
+  defp parse_expected_value(value, condition, _prefix, _label) when value in [nil, ""],
+    do: {:ok, condition}
+
+  defp parse_expected_value(value, condition, prefix, label) do
+    case Jason.decode(value) do
+      {:ok, decoded} ->
+        {:ok, Map.put(condition, "value", decoded)}
+
+      {:error, _} ->
+        field_error("#{prefix}[value]", "#{label}: condition value must be valid JSON.")
+    end
+  end
+
+  defp interpolate(message, opts) do
+    Enum.reduce(opts, message, fn {key, value}, text ->
+      String.replace(text, "%{#{key}}", inspect(value))
+    end)
+  end
+
+  defp parse_rows(rows, mode, prefix) when is_map(rows) do
     rows
     |> Enum.sort()
     |> Enum.reduce_while({:ok, %{}}, fn
@@ -184,27 +204,30 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
       {_, %{"key" => "", "value" => ""}}, acc ->
         {:cont, acc}
 
-      {_, %{"key" => key, "value" => value}}, {:ok, acc}
+      {index, %{"key" => key, "value" => value}}, {:ok, acc}
       when is_binary(key) and is_binary(value) ->
-        case parse_row(acc, key, value, mode, label) do
+        case parse_row(acc, key, value, mode, "#{prefix}[#{index}]") do
           {:ok, _} = result -> {:cont, result}
           error -> {:halt, error}
         end
 
       _, _ ->
-        {:halt, {:error, "#{label}: invalid input row."}}
+        {:halt, {:error, "Invalid input row."}}
     end)
   end
 
-  defp parse_rows(_rows, _mode, label), do: {:error, "#{label}: missing input rows."}
+  defp parse_rows(_rows, _mode, _prefix), do: {:error, "Missing input rows."}
 
-  defp parse_row(acc, key, value, mode, label) do
+  defp parse_row(acc, key, value, mode, prefix) do
     cond do
       String.trim(key) == "" ->
-        {:error, "#{label}: enter a key for each value."}
+        field_error("#{prefix}[key]", "Enter a key for this value.")
 
       Map.has_key?(acc, key) ->
-        {:error, "#{label}: #{key} is listed more than once."}
+        field_error("#{prefix}[key]", "#{key} is listed more than once.")
+
+      mode == :text and value == "" ->
+        field_error("#{prefix}[value]", "Enter a source path for #{key}.")
 
       mode == :text ->
         {:ok, Map.put(acc, key, value)}
@@ -212,10 +235,12 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
       true ->
         case Jason.decode(value) do
           {:ok, decoded} -> {:ok, Map.put(acc, key, decoded)}
-          {:error, _} -> {:error, "#{label}: #{key} must be a valid JSON value."}
+          {:error, _} -> field_error("#{prefix}[value]", "#{key} must be a valid JSON value.")
         end
     end
   end
+
+  defp field_error(field, message), do: {:error, %{field: field, message: message}}
 
   defp collect(items, fun) do
     items
@@ -253,13 +278,17 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
     assigns = assign(assigns, :pipelines, @pipelines)
 
     ~H"""
-    <aside id="workflow-step-editor" class="w-full flex-1 min-w-0 space-y-3">
+    <aside id="workflow-step-editor" class="w-full flex-1 min-w-0 space-y-3 [overflow-wrap:anywhere]">
       <h2 class="text-sm font-semibold">{@editor.name}</h2>
       <form id="workflow-step-form" phx-submit="save_step_edit" class="space-y-3">
-        <p :if={@editor.error} role="alert" class="rounded border border-red-400 p-3 text-sm">
+        <p
+          :if={is_binary(@editor.error)}
+          role="alert"
+          class="rounded border border-red-400 p-3 text-sm"
+        >
           {@editor.error}
         </p>
-        <fieldset disabled={not @editable} class="space-y-3">
+        <fieldset disabled={not @editable} class="min-w-0 space-y-3">
           <section class="rounded-xl border p-4 space-y-2">
             <h3 class="text-sm font-semibold">
               {if @editor.batch?, do: "Batch configuration", else: "Step inputs"}
@@ -270,6 +299,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
               values={@editor.config}
               mode={:json}
               submitted={@editor.submitted["inputs"]}
+              error={@editor.error}
               editable={@editable}
             />
           </section>
@@ -293,6 +323,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
                 prefix={"children[#{pipeline}][#{index}]"}
                 values={node["params"] || %{}}
                 mode={:json}
+                error={@editor.error}
                 submitted={get_in(@editor.submitted, ["children", pipeline, to_string(index)])}
                 editable={@editable}
               />
@@ -316,18 +347,27 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
                 prefix={"edges[#{index}][mapping]"}
                 values={edge["mapping"] || %{}}
                 mode={:text}
+                error={@editor.error}
                 submitted={get_in(@editor.submitted, ["edges", to_string(index), "mapping"])}
                 editable={@editable}
               />
               <.condition
                 prefix={"edges[#{index}][condition]"}
                 data={edge["condition"] || %{}}
+                error={@editor.error}
                 submitted={get_in(@editor.submitted, ["edges", to_string(index), "condition"])}
               />
             </details>
           </section>
         </fieldset>
-        <div class="flex justify-end gap-2">
+        <div class="flex flex-wrap items-center justify-end gap-2">
+          <a
+            :if={is_map(@editor.error)}
+            href="#workflow-step-field-error"
+            class="mr-auto text-sm underline text-[var(--zaq-text-color-body-danger)]"
+          >
+            Review invalid field
+          </a>
           <DSButton.button type="button" variant={:secondary} phx-click="cancel_step_edit">
             {if @editable, do: "Cancel", else: "Close"}
           </DSButton.button>
@@ -361,15 +401,21 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
 
     ~H"""
     <p :if={@rows == []} class="text-sm">None</p>
-    <div :for={{index, row} <- @rows} class="grid grid-cols-2 gap-2 py-1">
-      <label class="text-xs">
-        {if @mode == :text, do: "Target input", else: "Parameter"}
-        <input class={field_class()} name={"#{@prefix}[#{index}][key]"} value={row["key"]} />
-      </label>
-      <label class="text-xs">
-        {if @mode == :text, do: "Source path", else: "Value"}
-        <input class={field_class()} name={"#{@prefix}[#{index}][value]"} value={row["value"]} />
-      </label>
+    <div :for={{index, row} <- @rows} class="grid grid-cols-1 gap-2 sm:grid-cols-2 py-1">
+      <div>
+        <label class="text-xs">
+          {if @mode == :text, do: "Target input", else: "Parameter"}
+          <input {field_attrs(@error, "#{@prefix}[#{index}][key]")} value={row["key"]} />
+        </label>
+        <.field_feedback error={@error} name={"#{@prefix}[#{index}][key]"} />
+      </div>
+      <div>
+        <label class="text-xs">
+          {if @mode == :text, do: "Source path", else: "Value"}
+          <input {field_attrs(@error, "#{@prefix}[#{index}][value]")} value={row["value"]} />
+        </label>
+        <.field_feedback error={@error} name={"#{@prefix}[#{index}][value]"} />
+      </div>
       <label :if={@editable and row["key"] != ""} class="text-xs">
         <input
           type="checkbox"
@@ -397,35 +443,72 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowStepEditor do
     assigns = assign(assigns, data: data, ops: Enum.map(EdgeCondition.ops(), &to_string/1))
 
     ~H"""
-    <div class="grid grid-cols-2 gap-2">
-      <label class="text-xs">
-        Condition
-        <select class={field_class()} name={"#{@prefix}[op]"}>
-          <option value="">Always</option>
-          <option :for={op <- @ops} value={op} selected={op == @data["op"]}>{op}</option>
-        </select>
-      </label>
-      <label class="text-xs">
-        Field <input class={field_class()} name={"#{@prefix}[field]"} value={@data["field"]} />
-      </label>
-      <label class="text-xs">
-        Comparison type
-        <select class={field_class()} name={"#{@prefix}[type]"}>
-          <option value="">Default</option>
-          <option :for={type <- ~w(date datetime)} value={type} selected={type == @data["type"]}>
-            {type}
-          </option>
-        </select>
-      </label>
-      <label class="text-xs">
-        Expected value (JSON)
-        <input class={field_class()} name={"#{@prefix}[value]"} value={@data["value"]} />
-      </label>
+    <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <div>
+        <label class="text-xs">
+          Condition
+          <select {field_attrs(@error, "#{@prefix}[op]")}>
+            <option value="">Always</option>
+            <option :for={op <- @ops} value={op} selected={op == @data["op"]}>{op}</option>
+          </select>
+        </label>
+        <.field_feedback error={@error} name={"#{@prefix}[op]"} />
+      </div>
+      <div>
+        <label class="text-xs">
+          Field <input {field_attrs(@error, "#{@prefix}[field]")} value={@data["field"]} />
+        </label>
+        <.field_feedback error={@error} name={"#{@prefix}[field]"} />
+      </div>
+      <div>
+        <label class="text-xs">
+          Comparison type
+          <select {field_attrs(@error, "#{@prefix}[type]")}>
+            <option value="">Default</option>
+            <option :for={type <- ~w(date datetime)} value={type} selected={type == @data["type"]}>
+              {type}
+            </option>
+          </select>
+        </label>
+        <.field_feedback error={@error} name={"#{@prefix}[type]"} />
+      </div>
+      <div>
+        <label class="text-xs">
+          Expected value (JSON)
+          <input {field_attrs(@error, "#{@prefix}[value]")} value={@data["value"]} />
+        </label>
+        <.field_feedback error={@error} name={"#{@prefix}[value]"} />
+      </div>
     </div>
     """
   end
 
-  defp field_class do
-    "mt-1 block w-full rounded border px-2 py-1 text-sm bg-[var(--zaq-surface-color-raised)] text-[var(--zaq-text-color-body-default)]"
+  defp field_attrs(error, name) do
+    invalid? = match?(%{field: ^name}, error)
+
+    [
+      name: name,
+      class: [
+        "mt-1 block w-full min-w-0 rounded border px-2 py-1 text-sm bg-[var(--zaq-surface-color-raised)] text-[var(--zaq-text-color-body-default)]",
+        invalid? && "zaq-border-danger"
+      ],
+      "aria-invalid": if(invalid?, do: "true"),
+      "aria-describedby": if(invalid?, do: "workflow-step-field-error")
+    ]
+  end
+
+  defp field_feedback(assigns) do
+    ~H"""
+    <span
+      :if={match?(%{field: name} when name == @name, @error)}
+      id="workflow-step-field-error"
+      role="alert"
+      tabindex="-1"
+      phx-mounted={JS.focus(to: "[aria-describedby='workflow-step-field-error']")}
+      class="mt-1 block text-xs text-[var(--zaq-text-color-body-danger)]"
+    >
+      {@error.message}
+    </span>
+    """
   end
 end

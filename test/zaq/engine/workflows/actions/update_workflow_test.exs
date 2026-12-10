@@ -81,6 +81,19 @@ defmodule Zaq.Engine.Workflows.Actions.UpdateWorkflowTest do
              execute_update(%{workflow | id: Ecto.UUID.generate()}, %{"name" => "Missing"})
   end
 
+  test "rejects a no-op Start edge without persisting the update", %{
+    workflow: workflow,
+    edge: edge
+  } do
+    edges = [%{"from" => "start", "to" => "source"}, edge]
+
+    assert {:error, %{details: %{code: :validation, fields: %{edges: messages}}}} =
+             execute_update(workflow, %{"edges" => edges})
+
+    assert ~s(Start edge to "source" must have a mapping or condition) in messages
+    assert Workflows.workflow_definition(Workflows.get_workflow!(workflow.id))["edges"] == [edge]
+  end
+
   test "updates from the agent registry through the selected Action", %{workflow: workflow} do
     assert {:ok, [UpdateWorkflow]} = Zaq.Agent.Tools.Registry.resolve_modules(["workflow.update"])
 

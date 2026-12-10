@@ -419,10 +419,11 @@ defmodule Zaq.Engine.Workflows do
           {:ok, Workflow.t()} | {:error, Ecto.Changeset.t() | :not_found | :conflict}
   def update_workflow(workflow, attrs, opts \\ [])
 
-  def update_workflow(%Workflow{} = workflow, attrs, _opts) do
+  def update_workflow(%Workflow{} = workflow, attrs, opts) do
     workflow
     |> Workflow.changeset(attrs)
     |> validate_composition()
+    |> validate_edited_start_edges(opts[:validate_start_edges])
     |> Repo.update()
   end
 
@@ -433,7 +434,7 @@ defmodule Zaq.Engine.Workflows do
     Repo.transaction(fn ->
       with %Workflow{} = workflow <- Repo.one(query),
            true <- Workflow.revision(workflow) == revision,
-           {:ok, updated} <- update_workflow(workflow, attrs) do
+           {:ok, updated} <- update_workflow(workflow, attrs, validate_start_edges: true) do
         updated
       else
         nil -> Repo.rollback(:not_found)
@@ -686,6 +687,25 @@ defmodule Zaq.Engine.Workflows do
         )
     end
   end
+
+  defp validate_edited_start_edges(%Ecto.Changeset{valid?: true} = changeset, true) do
+    if Ecto.Changeset.changed?(changeset, :edges) do
+      %{"edges" => edges} = changeset |> Ecto.Changeset.apply_changes() |> serialize_steps()
+
+      Enum.reduce(Enum.filter(edges, &DagBuilder.noop_start_edge?/1), changeset, fn edge, acc ->
+        Ecto.Changeset.add_error(
+          acc,
+          :edges,
+          "Start edge to %{target} must have a mapping or condition",
+          target: edge["to"]
+        )
+      end)
+    else
+      changeset
+    end
+  end
+
+  defp validate_edited_start_edges(changeset, _validate?), do: changeset
 
   defp composition_resolver(self_id, self_snapshot) do
     fn

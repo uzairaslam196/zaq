@@ -389,14 +389,18 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
       <:page_tag>
         <.workflow_status_badge status={@workflow.status} />
       </:page_tag>
-      <div id="workflow-detail" phx-hook="WorkflowExport">
+      <div
+        id="workflow-detail"
+        phx-hook="WorkflowExport"
+        class="[&_.zaq-breadcrumb-row]:flex-wrap [&_.zaq-breadcrumb-trail]:min-w-0 [&_.zaq-breadcrumb-current]:[overflow-wrap:anywhere]"
+      >
         <DSBreadcrumb.page_breadcrumb items={[
           %{label: "Workflows", to: ~p"/bo/workflows"},
           %{label: @workflow.name, current: true}
         ]} />
 
         <%!-- Page actions --%>
-        <div class="flex items-center justify-end gap-2 mb-6">
+        <div class="flex flex-wrap items-center justify-end gap-2 mb-6">
           <DSButton.button
             variant={:primary}
             icon="hero-play"
@@ -434,7 +438,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
 
         <%!-- Metadata + DAG side by side --%>
         <div class={[
-          "grid gap-5 mb-6 items-start",
+          "grid grid-cols-1 gap-5 mb-6 items-start",
           if(@step_editor, do: "md:grid-cols-2", else: "lg:grid-cols-[16rem_minmax(0,1fr)]")
         ]}>
           <%!-- Details column --%>
@@ -527,6 +531,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
                 edges={@workflow.edges}
                 agents_by_id={@agents_by_id}
                 on_node_click={true}
+                select_start={false}
                 selected_step={@step_editor && @step_editor.name}
               />
             </div>
@@ -540,11 +545,11 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
 
         <%!-- Runs table --%>
         <div>
-          <div class="flex items-center justify-between mb-3">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <p class="font-mono text-[0.7rem] font-semibold text-black/50 uppercase tracking-wider">
               Runs ({@runs_total})
             </p>
-            <div class="flex items-center gap-1">
+            <div class="flex flex-wrap items-center gap-1">
               <span class="font-mono text-[0.68rem] text-black/35 mr-1">Show</span>
               <button
                 :for={n <- @per_page_options}
@@ -563,7 +568,7 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
             </div>
           </div>
 
-          <DSTable.table id="workflow-runs-table">
+          <DSTable.table id="workflow-runs-table" wrapper_class="min-w-0 overflow-x-auto">
             <:head>
               <.table_head_row>
                 <.table_cell element={:th}>
