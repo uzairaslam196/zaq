@@ -172,21 +172,13 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
   end
 
   def handle_event("run_workflow", %{"workflow_id" => _workflow_id}, socket) do
-    workflow = socket.assigns.workflow
-    source_event = manual_source_event(socket.assigns.current_user)
+    case fetch_workflow(socket.assigns.workflow.id, socket) do
+      {:ok, workflow} ->
+        create_manual_run(socket, workflow)
 
-    run_event =
-      Event.new(
-        %{module: Zaq.Engine.Workflows, function: :create_run, args: [workflow, source_event]},
-        :engine
-      )
-
-    case node_router().dispatch(run_event).response do
-      {:ok, run} ->
-        {:noreply, push_navigate(socket, to: ~p"/bo/workflows/#{workflow.id}/runs/#{run.id}")}
-
-      _ ->
-        {:noreply, put_flash(socket, :error, "Failed to create run.")}
+      :error ->
+        message = "Could not load the workflow. Refresh the page or return to Workflows."
+        {:noreply, put_flash(socket, :error, message)}
     end
   end
 
@@ -721,6 +713,24 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLive do
   end
 
   # ── Helpers ─────────────────────────────────────────────────────
+
+  defp create_manual_run(socket, workflow) do
+    source_event = manual_source_event(socket.assigns.current_user)
+
+    run_event =
+      Event.new(
+        %{module: Zaq.Engine.Workflows, function: :create_run, args: [workflow, source_event]},
+        :engine
+      )
+
+    case node_router().dispatch(run_event).response do
+      {:ok, run} ->
+        {:noreply, push_navigate(socket, to: ~p"/bo/workflows/#{workflow.id}/runs/#{run.id}")}
+
+      _ ->
+        {:noreply, put_flash(socket, :error, "Failed to create run.")}
+    end
+  end
 
   defp fetch_workflow(id, _socket) do
     event =

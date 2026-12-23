@@ -183,7 +183,138 @@ defmodule ZaqWeb.Live.BO.AI.WorkflowDetailLiveTest do
     end
   end
 
+  defp dispatch_to_engine(event) do
+    Api.handle_event(event, Keyword.get(event.opts, :action, :invoke), %{})
+  end
+
+  defp expect_workflow_lookup(response \\ &dispatch_to_engine/1) do
+    test_pid = self()
+
+    expect(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      send(test_pid, {:workflow_lookup, event})
+      response.(event)
+    end)
+  end
+
+  defp assert_workflow_lookup(id) do
+    assert_received {:workflow_lookup,
+                     %Zaq.Event{
+                       next_hop: %{destination: :engine, type: :sync},
+                       request: %{module: Workflows, function: :get_workflow!, args: [^id]}
+                     }}
+  end
+
+  defp assert_run_blocked(view, id) do
+    test_pid = self()
+
+    stub(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+      send(test_pid, {:unexpected_dispatch, event})
+      %{event | response: :error}
+    end)
+
+    html = view |> element("button[phx-click='run_workflow']") |> render_click()
+    assert_workflow_lookup(id)
+    refute_received {:unexpected_dispatch, _}
+    assert html =~ "Refresh the page or return to Workflows."
+    assert Workflows.list_runs(id) == []
+  end
+
   describe "run_workflow event" do
+    test "an open page snapshots the latest saved inputs and settings only for new runs", %{
+      conn: conn
+    } do
+      workflow = workflow_fixture()
+      original = run_fixture(workflow)
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+
+      params = %{"parts" => ["after"]}
+      settings = %{"context_window" => %{"max_context_tokens" => 4096}}
+
+      assert {:ok, _} =
+               Workflows.update_workflow(workflow, %{
+                 nodes: [%{@valid_node | params: params}],
+                 settings: settings
+               })
+
+      assert {:error, {:live_redirect, _}} =
+               view |> element("button[phx-click='run_workflow']") |> render_click()
+
+      [new_run] = Enum.reject(Workflows.list_runs(workflow.id), &(&1.id == original.id))
+      assert [%{"params" => ^params}] = new_run.steps_snapshot["nodes"]
+      assert new_run.settings_snapshot == settings
+
+      previous = Workflows.get_run!(original.id)
+      assert previous.steps_snapshot == original.steps_snapshot
+      assert previous.settings_snapshot == original.settings_snapshot
+    end
+
+    test "a deleted workflow shows a recovery message without dispatching run creation", %{
+      conn: conn
+    } do
+      workflow = workflow_fixture()
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      assert {:ok, _} = Workflows.delete_workflow(workflow)
+
+      expect_workflow_lookup()
+
+      assert_run_blocked(view, workflow.id)
+    end
+
+    test "an unavailable Engine prevents a run from the cached definition", %{conn: conn} do
+      workflow = workflow_fixture()
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+
+      expect_workflow_lookup(fn event ->
+        %{event | response: {:error, {:service_unavailable, :engine}}}
+      end)
+
+      assert_run_blocked(view, workflow.id)
+    end
+
+    test "Run dispatches the mounted workflow and authenticated actor despite forged input", %{
+      conn: conn,
+      user: user
+    } do
+      workflow = workflow_fixture()
+      other = workflow_fixture(%{name: "Other workflow"})
+      {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
+      {:ok, _} = Workflows.update_workflow(workflow, %{name: "Saved elsewhere"})
+      saved = Workflows.get_workflow!(workflow.id)
+
+      expect_workflow_lookup()
+
+      expect(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+        assert %{destination: :engine, type: :sync} = event.next_hop
+        assert %{module: Workflows, function: :create_run, args: [^saved, source]} = event.request
+        assert %Zaq.Event{name: :workflow_run_manual} = source
+        assert source.actor.user_id == user.id
+        assert source.actor.provider == "bo"
+        assert source.assigns == %{trigger_type: :manual, input: %{}, skip_permissions: true}
+
+        dispatch_to_engine(event)
+      end)
+
+      expect(Zaq.NodeRouterMock, :dispatch, fn %Zaq.Event{} = event ->
+        assert %{destination: :channels, type: :async} = event.next_hop
+        assert event.opts[:action] == :broadcast
+        assert {:broadcast, topic, {:run_created, run}} = event.request
+        assert topic == "workflow:#{workflow.id}"
+        assert run.workflow_id == workflow.id
+        event
+      end)
+
+      assert {:error, {:live_redirect, %{to: path}}} =
+               render_click(view, "run_workflow", %{
+                 "workflow_id" => other.id,
+                 "source_event" => %{"actor" => %{"user_id" => -1}, "skip_permissions" => false}
+               })
+
+      assert_workflow_lookup(workflow.id)
+      [run] = Workflows.list_runs(workflow.id)
+      assert path == ~p"/bo/workflows/#{workflow.id}/runs/#{run.id}"
+      assert Workflows.list_runs(other.id) == []
+    end
+
     test "run_workflow navigates to the run page on success", %{conn: conn} do
       workflow = workflow_fixture(%{name: "Runnable", nodes: [@valid_node]})
       {:ok, view, _html} = live(conn, ~p"/bo/workflows/#{workflow.id}")
